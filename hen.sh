@@ -11,7 +11,7 @@
 # After installing, manage with: sudo hen
 set -euo pipefail
 
-VERSION=0.1.2
+VERSION=0.1.3
 APP_DIR=/opt/hen
 ETC_DIR=/etc/hen
 ENV_FILE=$ETC_DIR/hen.env

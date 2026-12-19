@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 DEFAULT_PORT = 18731
 ENV_FILE = Path(os.environ.get("HEN_ENV_FILE", "/etc/hen/hen.env"))
 
@@ -255,6 +255,8 @@ class NodeAgent:
         self.port = conf_int("HEN_PORT", DEFAULT_PORT)
         self.iface = conf("HEN_IFACE")
         self.watch_seconds = conf_int("HEN_WATCH_SECONDS", 10, minimum=3)
+        self.tunnel_wait = conf_int("HEN_TUNNEL_WAIT_SECONDS", 15, minimum=3)  # per attempt
+        self.tunnel_deadline = conf_int("HEN_TUNNEL_DEADLINE_SECONDS", 180, minimum=10)  # all attempts
         self.last_ip = ""  # last public IP seen by the watcher or a change job
         # services whose long-lived connections stay on the old IP (e.g. komari-agent)
         self.restart_services = [
@@ -397,9 +399,9 @@ class NodeAgent:
                 self.after_ip_change("ip change detected", ip)
 
     def after_ip_change(self, reason: str, ip: str) -> list[str]:
-        """Refresh the wg tunnel first (so the bot can reach us again), then restart the
+        """Restore the wg tunnel first (so the bot can reach us again), then restart the
         configured services. Returns one line per service for the Telegram message."""
-        self.refresh_tunnel(reason)
+        self.restore_tunnel(reason)
         results = []
         for name in self.restart_services:
             try:
@@ -419,10 +421,51 @@ class NodeAgent:
             self.last_after = {"ip": ip, "results": results, "at": int(time.time())}
         return results
 
+    def wg_rx(self) -> int | None:
+        """Bytes received from the hub over wg (None if unknown)."""
+        try:
+            proc = subprocess.run(["wg", "show", self.iface, "transfer"], capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode != 0:
+            return None
+        total = 0
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1].isdigit():
+                total += int(parts[1])
+        return total
+
+    def restore_tunnel(self, reason: str) -> bool:
+        """After the public IP changes, the provider's NAT keeps mapping the existing wg
+        UDP flow to the old, dead IP. `/getip` reports the new IP a few seconds before
+        traffic really flows, so one port move can happen too early and land on the old
+        IP again. Move the port and wait for the hub to answer (it always does within
+        10s: WireGuard's passive keepalive); retry with a fresh port until it answers."""
+        if not self.iface:
+            logging.warning("HEN_IFACE is not set; cannot refresh the wg tunnel")
+            self.nudge_hub()
+            return False
+        deadline = time.time() + self.tunnel_deadline
+        attempt = 0
+        while time.time() < deadline:
+            attempt += 1
+            before = self.wg_rx()
+            self.refresh_tunnel(f"{reason} (attempt {attempt})")
+            if before is None:
+                return False  # cannot verify; one refresh is all we can do
+            wait_until = min(deadline, time.time() + self.tunnel_wait)
+            while time.time() < wait_until:
+                time.sleep(1)
+                now_rx = self.wg_rx()
+                if now_rx is not None and now_rx > before:
+                    logging.info("%s: tunnel to hub is back after %d attempt(s)", reason, attempt)
+                    return True
+        logging.warning("%s: hub did not answer within %ss", reason, self.tunnel_deadline)
+        return False
+
     def refresh_tunnel(self, reason: str) -> None:
-        """After the public IP changes, the provider's NAT keeps mapping the existing
-        wg UDP flow (refreshed by keepalives) to the old, dead IP. Moving wg to a new
-        local port starts a new flow, which gets the new IP; then nudge the hub."""
+        """Move wg to a new local UDP port (a new flow gets a fresh NAT mapping) and nudge the hub."""
         if self.iface:
             for _ in range(5):
                 port = random.randint(20000, 60000)
@@ -436,8 +479,6 @@ class NodeAgent:
                     logging.info("%s: moved wg %s to udp port %s", reason, self.iface, port)
                     break
                 logging.warning("wg set %s listen-port %s failed: %s", self.iface, port, proc.stderr.strip())
-        else:
-            logging.warning("HEN_IFACE is not set; cannot refresh the wg tunnel")
         self.nudge_hub()
 
     def nudge_hub(self) -> None:
