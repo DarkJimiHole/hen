@@ -21,6 +21,7 @@ import ipaddress
 import json
 import logging
 import os
+import random
 import re
 import socket
 import subprocess
@@ -35,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULT_PORT = 18731
 ENV_FILE = Path(os.environ.get("HEN_ENV_FILE", "/etc/hen/hen.env"))
 
@@ -251,6 +252,9 @@ class NodeAgent:
         self.poll_interval = float(conf("HEN_IP_POLL_INTERVAL", "2") or 2)
         self.hub = conf("HEN_HUB")
         self.port = conf_int("HEN_PORT", DEFAULT_PORT)
+        self.iface = conf("HEN_IFACE")
+        self.watch_seconds = conf_int("HEN_WATCH_SECONDS", 10, minimum=3)
+        self.last_ip = ""  # last public IP seen by the watcher or a change job
         self.lock = threading.Lock()
         self.job: dict[str, Any] = {
             "job": 0, "state": "idle", "old_ip": "", "new_ip": "",
@@ -348,9 +352,12 @@ class NodeAgent:
             time.sleep(self.poll_interval)
 
         if new_ip:
+            # refresh the tunnel before reporting success: the bot can only read the result through it
+            with self.lock:
+                self.last_ip = new_ip
+            self.refresh_tunnel(f"change job {job_id}")
             self._update_job(job_id, state="success", new_ip=new_ip, detail=detail, finished_at=int(time.time()))
             logging.info("change job %s done: %s -> %s", job_id, old_ip or "-", new_ip)
-            self.nudge_hub()
             return
         if accepted:
             error = f"服务商接口返回成功，但 {wait} 秒内 IP 没有变化"
@@ -360,6 +367,48 @@ class NodeAgent:
             error = "请求服务商接口失败，IP 也没有变化"
         self._update_job(job_id, state="failed", error=error, detail=detail, finished_at=int(time.time()))
         logging.warning("change job %s failed: %s (%s)", job_id, error, detail)
+
+    def watch_loop(self) -> None:
+        """Notice IP changes made by the provider itself and refresh the tunnel,
+        otherwise the bot can no longer reach this node to find out."""
+        while True:
+            time.sleep(self.watch_seconds)
+            with self.lock:
+                if self.job["state"] == "running":
+                    continue  # the change job handles its own refresh
+                last = self.last_ip
+            try:
+                ip = self.get_ip(timeout=5)
+            except HttpError:
+                continue
+            with self.lock:
+                if self.job["state"] == "running" or self.last_ip != last:
+                    continue
+                self.last_ip = ip
+            if last and ip != last:
+                logging.info("public ip changed outside a change job: %s -> %s", last, ip)
+                self.refresh_tunnel("ip change detected")
+
+    def refresh_tunnel(self, reason: str) -> None:
+        """After the public IP changes, the provider's NAT keeps mapping the existing
+        wg UDP flow (refreshed by keepalives) to the old, dead IP. Moving wg to a new
+        local port starts a new flow, which gets the new IP; then nudge the hub."""
+        if self.iface:
+            for _ in range(5):
+                port = random.randint(20000, 60000)
+                try:
+                    proc = subprocess.run(["wg", "set", self.iface, "listen-port", str(port)],
+                                          capture_output=True, text=True, timeout=10)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    logging.warning("wg set %s listen-port failed: %s", self.iface, exc)
+                    break
+                if proc.returncode == 0:
+                    logging.info("%s: moved wg %s to udp port %s", reason, self.iface, port)
+                    break
+                logging.warning("wg set %s listen-port %s failed: %s", self.iface, port, proc.stderr.strip())
+        else:
+            logging.warning("HEN_IFACE is not set; cannot refresh the wg tunnel")
+        self.nudge_hub()
 
     def nudge_hub(self) -> None:
         """Send a few packets over wg so the server learns our new endpoint at once
@@ -1514,6 +1563,7 @@ def main(argv: list[str]) -> int:
         return 0
     if command == "node":
         node = NodeAgent()
+        threading.Thread(target=node.watch_loop, name="watch", daemon=True).start()
         return serve_agent("node", node.routes())
     if command == "relay":
         return serve_agent("relay", RelayAgent().routes())

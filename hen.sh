@@ -11,7 +11,7 @@
 # After installing, manage with: sudo hen
 set -euo pipefail
 
-VERSION=0.1.0
+VERSION=0.1.1
 APP_DIR=/opt/hen
 ETC_DIR=/etc/hen
 ENV_FILE=$ETC_DIR/hen.env
@@ -192,6 +192,9 @@ ProtectHome=true
 ReadWritePaths=$DATA_DIR" ;;
         node)  extra="User=$SVC_USER
 Group=$SVC_USER
+# wg set <iface> listen-port: refresh the tunnel after the public IP changes
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true" ;;
