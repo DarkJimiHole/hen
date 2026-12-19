@@ -36,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 DEFAULT_PORT = 18731
 ENV_FILE = Path(os.environ.get("HEN_ENV_FILE", "/etc/hen/hen.env"))
 
@@ -53,6 +53,7 @@ PROVIDERS: dict[str, dict[str, Any]] = {
 
 IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+SERVICE_NAME_RE = re.compile(r"^[A-Za-z0-9@._:-]+$")
 HOSTNAME_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
 
 
@@ -255,10 +256,15 @@ class NodeAgent:
         self.iface = conf("HEN_IFACE")
         self.watch_seconds = conf_int("HEN_WATCH_SECONDS", 10, minimum=3)
         self.last_ip = ""  # last public IP seen by the watcher or a change job
+        # services whose long-lived connections stay on the old IP (e.g. komari-agent)
+        self.restart_services = [
+            name for name in conf("HEN_RESTART_SERVICES").replace(",", " ").split() if SERVICE_NAME_RE.match(name)
+        ]
+        self.last_after: dict[str, Any] = {}  # result of the last after_ip_change
         self.lock = threading.Lock()
         self.job: dict[str, Any] = {
             "job": 0, "state": "idle", "old_ip": "", "new_ip": "",
-            "error": "", "detail": "", "started_at": 0, "finished_at": 0,
+            "error": "", "detail": "", "restarted": [], "started_at": 0, "finished_at": 0,
         }
 
     def routes(self) -> dict[tuple[str, str], Route]:
@@ -289,7 +295,7 @@ class NodeAgent:
 
     def h_ip(self, _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         try:
-            return 200, {"ok": True, "ip": self.get_ip()}
+            return 200, {"ok": True, "ip": self.get_ip(), "after_change": self.last_after}
         except HttpError as exc:
             return 502, {"ok": False, "error": str(exc)}
 
@@ -303,7 +309,7 @@ class NodeAgent:
                 return 200, {"ok": True, **self.job}
             self.job = {
                 "job": self.job["job"] + 1, "state": "running", "old_ip": "", "new_ip": "",
-                "error": "", "detail": "", "started_at": int(time.time()), "finished_at": 0,
+                "error": "", "detail": "", "restarted": [], "started_at": int(time.time()), "finished_at": 0,
             }
             job_id = self.job["job"]
             snapshot = dict(self.job)
@@ -355,8 +361,9 @@ class NodeAgent:
             # refresh the tunnel before reporting success: the bot can only read the result through it
             with self.lock:
                 self.last_ip = new_ip
-            self.refresh_tunnel(f"change job {job_id}")
-            self._update_job(job_id, state="success", new_ip=new_ip, detail=detail, finished_at=int(time.time()))
+            restarted = self.after_ip_change(f"change job {job_id}", new_ip)
+            self._update_job(job_id, state="success", new_ip=new_ip, detail=detail, restarted=restarted,
+                             finished_at=int(time.time()))
             logging.info("change job %s done: %s -> %s", job_id, old_ip or "-", new_ip)
             return
         if accepted:
@@ -387,7 +394,30 @@ class NodeAgent:
                 self.last_ip = ip
             if last and ip != last:
                 logging.info("public ip changed outside a change job: %s -> %s", last, ip)
-                self.refresh_tunnel("ip change detected")
+                self.after_ip_change("ip change detected", ip)
+
+    def after_ip_change(self, reason: str, ip: str) -> list[str]:
+        """Refresh the wg tunnel first (so the bot can reach us again), then restart the
+        configured services. Returns one line per service for the Telegram message."""
+        self.refresh_tunnel(reason)
+        results = []
+        for name in self.restart_services:
+            try:
+                proc = subprocess.run(["systemctl", "restart", name], capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                results.append(f"{name} 重启失败：{exc}")
+                logging.warning("%s: restart %s failed: %s", reason, name, exc)
+                continue
+            if proc.returncode == 0:
+                results.append(f"{name} 已重启")
+                logging.info("%s: restarted %s", reason, name)
+            else:
+                error = (proc.stderr.strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+                results.append(f"{name} 重启失败：{error}")
+                logging.warning("%s: restart %s failed: %s", reason, name, error)
+        with self.lock:
+            self.last_after = {"ip": ip, "results": results, "at": int(time.time())}
+        return results
 
     def refresh_tunnel(self, reason: str) -> None:
         """After the public IP changes, the provider's NAT keeps mapping the existing
@@ -877,7 +907,8 @@ class Bot:
             if self.is_changing(addr):
                 continue
             try:
-                ip = self.agent("GET", addr, "/ip", timeout=10)["ip"]
+                answer = self.agent("GET", addr, "/ip", timeout=10)
+                ip = answer["ip"]
             except (HttpError, KeyError) as exc:
                 with self.store.lock:
                     if addr in self.store.nodes and self.store.nodes[addr].get("online", True):
@@ -902,6 +933,9 @@ class Bot:
                 logging.info("node %s ip changed outside the bot: %s -> %s", addr, old, ip)
                 lines = [f"{self.node_label(addr)} IP 已变化", "不是通过 Bot 更换的，已自动同步。",
                          f"变化前：{old}", f"变化后：{ip}", purity_line(ip)]
+                after = answer.get("after_change") or {}
+                if after.get("ip") == ip and after.get("results"):
+                    lines.append("落地机：" + "，".join(after["results"]))
                 if results:
                     lines.append("")
                     lines.extend(line for line, _ in results)
@@ -1279,6 +1313,8 @@ class Bot:
                 f"耗时：{int(time.time() - started)} 秒",
                 purity_line(new_ip),
             ]
+            if result.get("restarted"):
+                lines.append("落地机：" + "，".join(result["restarted"]))
             results = self.reconcile(addr, new_ip)
             if results:
                 lines.append("")

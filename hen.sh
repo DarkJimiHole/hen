@@ -11,7 +11,7 @@
 # After installing, manage with: sudo hen
 set -euo pipefail
 
-VERSION=0.1.1
+VERSION=0.1.2
 APP_DIR=/opt/hen
 ETC_DIR=/etc/hen
 ENV_FILE=$ETC_DIR/hen.env
@@ -190,11 +190,7 @@ NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true
 ReadWritePaths=$DATA_DIR" ;;
-        node)  extra="User=$SVC_USER
-Group=$SVC_USER
-# wg set <iface> listen-port: refresh the tunnel after the public IP changes
-AmbientCapabilities=CAP_NET_ADMIN
-CapabilityBoundingSet=CAP_NET_ADMIN
+        node)  extra="# runs as root: after an IP change it runs wg set <iface> listen-port and systemctl restart
 NoNewPrivileges=true
 ProtectSystem=full
 ProtectHome=true" ;;
@@ -322,6 +318,24 @@ install_node() {
         echo "不能为空，也不能包含引号、反斜杠、\$ 和反引号"
     done
 
+    # Services whose long-lived connections stay on the old IP (probe agents etc.); restart them after an IP change
+    local known=(komari-agent nezha-agent) detected=() svc services bad def
+    for svc in "${known[@]}"; do systemctl cat "$svc.service" >/dev/null 2>&1 && detected+=("$svc"); done
+    if grep -q '^HEN_RESTART_SERVICES=' "$ENV_FILE" 2>/dev/null; then def=$(env_get HEN_RESTART_SERVICES); else def="${detected[*]}"; fi
+    echo
+    echo "IP 变化后需要重启的服务：探针等长连接会卡在旧 IP 上，重启后才会重新连接。"
+    [ ${#detected[@]} -gt 0 ] && echo "检测到：${detected[*]}"
+    while :; do
+        ask "需要重启的服务（多个用空格分隔，输入 - 表示不重启）" "$def"
+        services="$REPLY"; [ "$services" != "-" ] || services=""
+        bad=""
+        for svc in $services; do
+            [[ "$svc" =~ ^[A-Za-z0-9@._:-]+$ ]] && systemctl cat "$svc" >/dev/null 2>&1 || bad="$bad $svc"
+        done
+        [ -z "$bad" ] && break
+        echo "找不到这些服务：$bad"
+    done
+
     info "测试服务商接口…"
     if ip=$(HEN_ENV_FILE=/dev/null HEN_PROVIDER="$provider" python3 "$APP_DIR/hen.py" getip 2>&1); then
         info "当前公网 IP：$ip"
@@ -330,14 +344,14 @@ install_node() {
         confirm "仍然继续安装？" n || exit 1
     fi
 
-    ensure_user
     write_env HEN_ROLE=node "HEN_IFACE=$WG_IFACE" "HEN_LISTEN=$LISTEN" "HEN_HUB=$HUB" "HEN_PORT=$DEFAULT_PORT" \
-        "HEN_NAME=$name" "HEN_PROVIDER=$provider"
+        "HEN_NAME=$name" "HEN_PROVIDER=$provider" "HEN_RESTART_SERVICES=$services"
     write_service node "$WG_IFACE"
     open_ufw "$WG_IFACE" "$HUB" "$DEFAULT_PORT"
     start_service
     hr
     info "落地 agent 已安装：$name（$provider），监听 $LISTEN:$DEFAULT_PORT，只接受 $HUB"
+    [ -n "$services" ] && echo "  IP 变化后会重启：$services"
     echo "  在 Telegram 里点「扫描机器」就能看到这台机器"
     hr
 }
@@ -424,6 +438,7 @@ do_status() {
     case "$cur" in
         bot)   echo "wg 网段：$(env_get HEN_NET).0/24　本机：$(env_get HEN_SELF_IP)" ;;
         node)  echo "服务商：$(env_get HEN_PROVIDER)　监听：$(env_get HEN_LISTEN):$(env_get HEN_PORT)"
+               echo "IP 变化后重启：$(env_get HEN_RESTART_SERVICES | grep . || echo 无)"
                echo "当前公网 IP：$(python3 "$APP_DIR/hen.py" getip 2>&1)" ;;
         relay) echo "监听：$(env_get HEN_LISTEN):$(env_get HEN_PORT)"
                echo "转发规则（ID / 入口端口 / 目标 / 备注）："

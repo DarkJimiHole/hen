@@ -8,6 +8,7 @@
 - 每 30 秒巡检一次，服务商自己换了 IP 也会自动同步并通知
 - 新 IP 秒级推送到中转机，调用 `nf --set-dest-ip-by-remark` 更新转发规则
 - 可选 Cloudflare DDNS
+- IP 变化后自动恢复 wg 隧道，并重启指定的服务（例如 komari、哪吒探针，它们的长连接会卡在旧 IP 上）
 - 安装像 [wg.sh](https://github.com/DarkJimiHole/wg) 一样傻瓜：自动检测 wg 组网，几乎不用填参数
 - 只用 Python 标准库，不改动 easynftables、ippanelbot、ippanelreceiver
 
@@ -56,7 +57,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/DarkJimiHole/hen/main/hen.sh
 | 角色 | 只需要回答 |
 |---|---|
 | Bot | Telegram Bot Token、允许的 chat ID；Cloudflare API Token 和 Zone ID（可跳过） |
-| 落地 agent | 服务商（HighEndNetwork）、机器名 |
+| 落地 agent | 服务商（HighEndNetwork）、机器名、IP 变化后要重启的服务（自动检测 komari-agent、nezha-agent） |
 | 中转 agent | 机器名 |
 
 wg 接口、隧道地址、Bot 的地址、`nf` 路径都自动检测。
@@ -101,14 +102,14 @@ sudo hen uninstall
 - 配置：`/etc/hen/hen.env`
 - Bot 数据（机器列表、绑定）：`/var/lib/hen/state.json`
 - systemd 服务：`hen.service`
-- 系统用户：`hen`（Bot 和落地 agent 用它运行；中转 agent 需要调用 `nf`，以 root 运行）
+- 系统用户：`hen`（Bot 用它运行；落地 agent 要执行 `wg set` 和 `systemctl restart`，中转 agent 要调用 `nf`，这两个以 root 运行）
 
 ## 注意
 
 - **Bot 要用新的 Telegram Bot Token**，不要和 ippanelbot 共用：同一个 Token 只能有一个程序收消息。
 - **easynftables 开了白名单时**，C 的请求会被拦截。安装中转 agent 时会检测，并提示把 C 的隧道 IP 加入手动白名单。
 - agent 默认端口 TCP `18731`，只在 wg 接口上监听。本机开了 ufw 时，安装脚本会自动放行 C 的隧道 IP。
-- 换 IP 期间落地机会断网约 30 秒，换完后落地 agent 会主动发包，让 wg 隧道立刻恢复。
+- 换 IP 期间落地机会断网约 30 秒。服务商的 NAT 会把已有的连接留在旧 IP 上，所以落地 agent 发现 IP 变化后（Bot 换的或服务商自己换的，每 10 秒检查一次）会把 wg 换到新的本地端口，并重启配置的服务。要修改重启的服务：`sudo hen config`。
 
 ## 服务商
 
